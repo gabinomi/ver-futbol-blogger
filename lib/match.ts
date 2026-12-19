@@ -13,7 +13,7 @@ export interface EspnEvent {
   state: string; detail: string
   home: EspnTeam; away: EspnTeam
 }
-export interface Candidate { ev: EspnEvent; swapped: boolean; nameScore: number; maxTeam: number; diffMin: number; score: number }
+export interface Candidate { ev: EspnEvent; swapped: boolean; nameScore: number; maxTeam: number; minTeam: number; diffMin: number; score: number }
 
 // ───────────────────────── Normalización ─────────────────────────
 const strip = (s: string) =>
@@ -35,6 +35,7 @@ const ALIAS: Record<string, string> = {
   'tottenham': 'tottenham hotspur', 'wolves': 'wolverhampton wanderers',
   'river': 'river plate', 'boca': 'boca juniors', 'velez': 'velez sarsfield',
   'atletico madrid': 'atletico madrid', 'atl madrid': 'atletico madrid', 'atleti': 'atletico madrid',
+  'olympique lyonnais': 'lyon', 'olympique marseille': 'marseille', 'olympique de marseille': 'marseille',
   'estudiantes lp': 'estudiantes de la plata', 'gimnasia lp': 'gimnasia la plata', 'sj earthquakes': 'san jose earthquakes',
   'corea del sur': 'south korea', 'costa de marfil': 'ivory coast', 'paises bajos': 'netherlands',
 }
@@ -106,6 +107,7 @@ const LIGAS: Array<[RegExp, Lg[]]> = [
   [/concacaf.*(eliminat|qualif)/, [S('fifa.worldq.concacaf')]],
   [/gold cup/, [S('concacaf.gold')]],
   [/champions.*concacaf|concacaf.*champions/, [S('concacaf.champions')]],
+  [/centroamericana|uncaf/, [S('concacaf.central.american.cup')]],
   [/naciones|nations league/, [S('uefa.nations')]],
   [/libertadores/, [S('conmebol.libertadores')]],
   [/sudamericana/, [S('conmebol.sudamericana')]],
@@ -121,7 +123,9 @@ const LIGAS: Array<[RegExp, Lg[]]> = [
   [/europa/, [S('uefa.europa')]],
   [/copa argentina/, [S('arg.copa')]],
   [/primera nacional|nacional b/, [S('arg.2')]],
-  [/copa de la liga|trofeo de campeones|supercopa argentina/, [S('arg.1'), S('arg.copa')]],
+  [/trofeo de campeones/, [S('arg.trofeo_de_la_campeones'), S('arg.1'), S('arg.copa')]],
+  [/supercopa argentina/, [S('arg.supercopa'), S('arg.1')]],
+  [/copa de la liga/, [S('arg.1'), S('arg.copa')]],
   [/liga profesional/, [S('arg.1')]],
   [/laliga 2|la liga 2|hypermotion|segunda/, [S('esp.2')]],
   [/copa del rey/, [S('esp.copa_del_rey')]],
@@ -188,16 +192,16 @@ export function mejorCandidato(title: string, time: string, pool: EspnEvent[], n
     const swapped = inverse > direct
     const nameScore = Math.max(direct, inverse)
     const sh = swapped ? [similarity(t.home, ev.away.name), similarity(t.away, ev.home.name)] : [similarity(t.home, ev.home.name), similarity(t.away, ev.away.name)]
-    const maxTeam = Math.max(sh[0], sh[1])
+    const maxTeam = Math.max(sh[0], sh[1]), minTeam = Math.min(sh[0], sh[1])
     const diffMin = cands.length ? Math.min(...cands.map(c => Math.abs(ev.ms - c))) / 60000 : 9999
     const timeScore = diffMin <= 30 ? 1 : diffMin <= 90 ? 0.6 : diffMin <= 180 ? 0.25 : 0
     const score = 0.7 * nameScore + 0.3 * timeScore
-    const c: Candidate = { ev, swapped, nameScore, maxTeam, diffMin, score }
+    const c: Candidate = { ev, swapped, nameScore, maxTeam, minTeam, diffMin, score }
     if (!top || c.score > top.score) top = c
   }
   if (!top) return { best: null, top: null }
   // Aceptar: nombres razonablemente parecidos y hora cercana, o un equipo casi idéntico con hora muy cercana
-  const ok = (top.nameScore >= 0.55 && top.diffMin <= 180 && top.score >= 0.5) || (top.maxTeam >= 0.85 && top.diffMin <= 60)
+  const ok = top.minTeam >= 0.3 && ((top.nameScore >= 0.55 && top.diffMin <= 180 && top.score >= 0.5) || (top.maxTeam >= 0.85 && top.diffMin <= 60))
   return { best: ok ? top : null, top }
 }
 
@@ -230,7 +234,7 @@ export function armarEnriquecimiento(c: Candidate): Enriquecimiento {
 
 // ───────────────────────── Consulta a ESPN (con caché) ─────────────────────────
 const TTL = 60 * 1000
-const cache = new Map<string, { t: number; data: EspnEvent[] }>()
+const cache = new Map<string, { t: number; data: EspnEvent[]; modo: string }>()
 const ymd = (ms: number) => new Date(ms - 5 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '')
 
 function parseEspn(json: any, sport: string, slug: string): EspnEvent[] {
@@ -263,31 +267,60 @@ function parseEspn(json: any, sport: string, slug: string): EspnEvent[] {
   return out
 }
 
-async function getJson(url: string): Promise<any | null> {
-  try {
-    const r = await fetch(url, { headers: { Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout(4000) })
-    return r.ok ? await r.json() : null
-  } catch { return null }
+async function getJson(url: string, reintentos = 1): Promise<any | null> {
+  for (let i = 0; i <= reintentos; i++) {
+    try {
+      const r = await fetch(url, { headers: { Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout(5000) })
+      if (r.ok) return await r.json()
+    } catch { /* se reintenta */ }
+  }
+  return null
 }
 
-export async function cargarLiga(lg: Lg, nowMs: number): Promise<EspnEvent[]> {
+// Ejecuta tareas con un máximo de N a la vez
+async function conLimite<T>(tareas: Array<() => Promise<T>>, n: number): Promise<T[]> {
+  const out: T[] = new Array(tareas.length)
+  let i = 0
+  const worker = async () => { while (i < tareas.length) { const k = i++; out[k] = await tareas[k]() } }
+  await Promise.all(Array.from({ length: Math.min(n, tareas.length) }, worker))
+  return out
+}
+
+export interface LigaCargada { data: EspnEvent[]; modo: string }
+// La fecha de ESPN (hora del Este ≈ UTC-5 en invierno) coincide con la hora de la agenda (UTC-5): se piden hoy, mañana y ayer.
+export async function cargarLiga(lg: Lg, nowMs: number): Promise<LigaCargada> {
   const key = lg.sport + '/' + lg.slug
   const hit = cache.get(key)
-  if (hit && nowMs - hit.t < TTL) return hit.data
-  const base = `https://site.api.espn.com/apis/site/v2/sports/${lg.sport}/${lg.slug}/scoreboard?limit=100`
-  let json = await getJson(`${base}&dates=${ymd(nowMs - 86400000)}-${ymd(nowMs + 86400000)}`)
-  if (!json) json = await getJson(base)
-  const data = json ? parseEspn(json, lg.sport, lg.slug) : []
-  cache.set(key, { t: nowMs, data })
-  return data
+  if (hit && nowMs - hit.t < TTL) return { data: hit.data, modo: hit.modo }
+  const base = `https://site.api.espn.com/apis/site/v2/sports/${lg.sport}/${lg.slug}/scoreboard`
+  const dias = [ymd(nowMs), ymd(nowMs + 86400000), ymd(nowMs - 86400000)]
+  const resp = await Promise.all(dias.map(d => getJson(`${base}?dates=${d}`)))
+  const okDias = resp.filter(Boolean).length
+  const vistos = new Set<string>()
+  let data: EspnEvent[] = []
+  resp.forEach(j => { if (j) parseEspn(j, lg.sport, lg.slug).forEach(e => { if (!vistos.has(e.id)) { vistos.add(e.id); data.push(e) } }) })
+  let modo = `dias ${okDias}/3`
+  if (!okDias) {                                   // último recurso: el tablero por defecto de ESPN
+    const j = await getJson(base)
+    data = j ? parseEspn(j, lg.sport, lg.slug) : []
+    modo = j ? 'base (sin fecha)' : 'error'
+  }
+  cache.set(key, { t: nowMs, data, modo })
+  return { data, modo }
 }
 
 // ───────────────────────── API pública del módulo ─────────────────────────
 export interface InformeItem { title: string; league: string; slugs: string[]; estado: 'ok' | 'sin-liga' | 'sin-titulo' | 'no-futbol' | 'liga-sin-partidos' | 'sin-match'; mejor?: { espn: string; nameScore: number; diffMin: number }; usado?: string }
-export interface LigaInfo { slug: string; partidos: number }
+export interface LigaInfo { slug: string; partidos: number; modo: string; fechas: string[] }
 const MAX_LIGAS = 45
 
 export async function enriquecerEventos(events: any[], debug = false): Promise<{ events: any[]; informe: InformeItem[]; ligas: LigaInfo[] }> {
+  // Tope de tiempo: si ESPN tarda demasiado se devuelve la agenda sin enriquecer (nunca se rompe)
+  const limite = new Promise<{ events: any[]; informe: InformeItem[]; ligas: LigaInfo[] }>(res => setTimeout(() => res({ events, informe: [], ligas: [] }), 9000))
+  return Promise.race([enriquecerInterno(events, debug), limite])
+}
+
+async function enriquecerInterno(events: any[], debug: boolean): Promise<{ events: any[]; informe: InformeItem[]; ligas: LigaInfo[] }> {
   const informe: InformeItem[] = []
   try {
     const nowMs = Date.now()
@@ -306,11 +339,16 @@ export async function enriquecerEventos(events: any[], debug = false): Promise<{
     })
     respaldo.forEach(l => { if (!need.has(l.sport + '/' + l.slug)) need.set(l.sport + '/' + l.slug, l) })
     const lista = Array.from(need.values()).slice(0, MAX_LIGAS)
-    const cargadas = await Promise.all(lista.map(l => cargarLiga(l, nowMs)))
+    const res = await conLimite(lista.map(l => () => cargarLiga(l, nowMs)), 12)
+    const cargadas = res.map(r => r.data)
     const porClave = new Map<string, EspnEvent[]>()
     lista.forEach((l, i) => porClave.set(l.sport + '/' + l.slug, cargadas[i]))
     const todos: EspnEvent[] = ([] as EspnEvent[]).concat(...cargadas)
-    const ligas: LigaInfo[] = lista.map((l, i) => ({ slug: l.slug, partidos: cargadas[i].length }))
+    const dia = (ms: number) => new Date(ms - 5 * 3600 * 1000).toISOString().slice(0, 10)
+    const ligas: LigaInfo[] = lista.map((l, i) => ({
+      slug: l.slug, partidos: cargadas[i].length, modo: res[i].modo,
+      fechas: Array.from(new Set(cargadas[i].map(e => dia(e.ms)))).sort(),
+    }))
 
     // 3) emparejar
     const resultado = new Map<string, Enriquecimiento>()
@@ -326,7 +364,7 @@ export async function enriquecerEventos(events: any[], debug = false): Promise<{
         lgs.forEach(l => { pool = pool.concat(porClave.get(l.sport + '/' + l.slug) || []) })
         let r = mejorCandidato(u.title, u.time, pool, nowMs)
         // sin coincidencia en su liga: probar contra todo lo descargado
-        if (!r.best && todos.length) r = mejorCandidato(u.title, u.time, todos, nowMs)
+        if (!r.best && todos.length) { const r2 = mejorCandidato(u.title, u.time, todos, nowMs); if (r2.best && r2.best.nameScore >= 0.7) r = r2; else if (!r.top) r = r2 }
         item.estado = !lgs0.length ? 'sin-liga' : (!pool.length ? 'liga-sin-partidos' : 'sin-match')
         if (r.top) item.mejor = { espn: r.top.ev.home.name + ' vs ' + r.top.ev.away.name, nameScore: +r.top.nameScore.toFixed(2), diffMin: Math.round(r.top.diffMin) }
         if (r.best) { resultado.set(k, armarEnriquecimiento(r.best)); item.estado = 'ok'; item.usado = r.best.ev.slug }
